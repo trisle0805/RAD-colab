@@ -41,7 +41,7 @@ class OpenSkinCAPDataset(Dataset):
         self.case_id_column, self.image_column, self.caption_column = _resolve_columns(
             fields, case_id_column, image_column, caption_column, self.csv_path
         )
-        inferred_labels = tuple(label_columns or fields[2:])
+        inferred_labels = tuple(label_columns or (field for field in fields if field.startswith("label_")))
         if not inferred_labels:
             raise ValueError(f"{self.csv_path}: no disease label columns")
         if any(column not in fields for column in inferred_labels):

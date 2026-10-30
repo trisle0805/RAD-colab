@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from open_baseline.data import OpenSkinCAPDataset
 from open_baseline.engine import OpenTrainer, OpenTrainerConfig
+from open_baseline.engine.trainer import _canonical_selection_metric, _optimizer_groups
 
 
 def _write_split(tmp_path: Path, name: str, rows, labels=("label_a", "label_b")) -> Path:
@@ -34,6 +35,15 @@ def test_open_dataset_masks_caption_and_derives_disease_index(tmp_path: Path) ->
     assert row["caption"] == "[DISEASE] and [DISEASE] are noted."
 
 
+def test_open_dataset_inferrs_label_columns_in_named_schema(tmp_path: Path) -> None:
+    Image.new("RGB", (2, 2)).save(tmp_path / "one.png")
+    path = tmp_path / "named.csv"
+    path.write_text("case_id,image,text,label_a,label_b\ncase-1,one.png,note,1,0\n", encoding="utf-8")
+    dataset = OpenSkinCAPDataset(path, disease_aliases=[], image_root=tmp_path)
+    assert dataset.class_order == ("label_a", "label_b")
+    assert dataset[0]["disease_index"] == 0
+
+
 def test_open_dataset_rejects_non_single_labels_and_order_mismatch(tmp_path: Path) -> None:
     invalid = _write_split(tmp_path, "invalid.csv", [{"image": "a.png", "text": "x", "label_a": 1, "label_b": 1}])
     with pytest.raises(ValueError, match="exactly one"):
@@ -54,11 +64,38 @@ class _TinyModel(nn.Module):
     def forward(self, images, tokens): return {"logits": self.logits[: images.shape[0]]}
 
 
+class _TinyBertModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.encoder = nn.Module()
+        self.encoder.layer = nn.ModuleList([nn.Linear(1, 1) for _ in range(12)])
+
+
+class _GroupedModel(_TinyModel):
+    def __init__(self):
+        super().__init__()
+        self.head = nn.Linear(1, 1)
+        self.text_encoder = nn.Module()
+        self.text_encoder.bert_model = _TinyBertModel()
+        for parameter in self.text_encoder.parameters(): parameter.requires_grad_(False)
+        for layer in self.text_encoder.bert_model.encoder.layer[-2:]: layer.requires_grad_(True)
+
+
 def test_trainer_exports_rad_aligned_multiclass_metrics(tmp_path: Path) -> None:
-    trainer = OpenTrainer(model=_TinyModel(), tokenizer=lambda captions: {"attention_mask": torch.ones(len(captions), 1, dtype=torch.long)}, config=OpenTrainerConfig(device="cpu", learning_rate=1e-3, weight_decay=0.0, selection_metric="macro_f1", topk=(1, 2)), output_dir=tmp_path, run_config={}, class_order=["a", "b"])
+    trainer = OpenTrainer(model=_GroupedModel(), tokenizer=lambda captions: {"attention_mask": torch.ones(len(captions), 1, dtype=torch.long)}, config=OpenTrainerConfig(device="cpu", head_lr=1e-3, bert_lr=1e-4, weight_decay=0.0, selection_metric="macro_f1", topk=(1, 2)), output_dir=tmp_path, run_config={}, class_order=["a", "b"])
     metrics = trainer.evaluate(DataLoader(_TinyDataset(), batch_size=2), artifact_name="val")
     assert metrics["macro_f1"] == pytest.approx(1.0)
     assert metrics["balanced_accuracy"] == pytest.approx(1.0)
     assert metrics["top1_accuracy"] == pytest.approx(1.0)
     assert metrics["mrr_at_2"] == pytest.approx(1.0)
     assert (tmp_path / "predictions" / "val.npz").is_file()
+
+
+def test_optimizer_groups_and_selection_metric_aliases() -> None:
+    model = _GroupedModel()
+    config = OpenTrainerConfig(device="cpu", head_lr=1e-4, bert_lr=1e-5)
+    groups = _optimizer_groups(model, config)
+    assert [group["lr"] for group in groups] == [1e-4, 1e-5]
+    assert {id(parameter) for group in groups for parameter in group["params"]} == {id(parameter) for parameter in model.parameters() if parameter.requires_grad}
+    assert _canonical_selection_metric("accuracy") == "top1_accuracy"
+    assert _canonical_selection_metric("top1") == "top1_accuracy"

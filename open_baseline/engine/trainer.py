@@ -13,13 +13,16 @@ import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 
+from proposition.engine.text_encoder_adaptation import selected_bert_layers
+
 
 @dataclass(frozen=True)
 class OpenTrainerConfig:
     device: str
-    learning_rate: float
-    weight_decay: float
-    selection_metric: str
+    head_lr: float = 1e-4
+    bert_lr: float = 1e-5
+    weight_decay: float = 1e-4
+    selection_metric: str = "top1_accuracy"
     topk: tuple[int, ...] = (1, 2, 3)
 
 
@@ -30,13 +33,13 @@ class OpenTrainer:
         self, *, model: nn.Module, tokenizer: Callable[[list[str]], Mapping[str, Tensor]], config: OpenTrainerConfig,
         output_dir: str | Path, run_config: Mapping[str, Any], class_order: list[str],
     ) -> None:
-        if config.selection_metric not in {"accuracy", "macro_f1", "balanced_accuracy"}:
-            raise ValueError("selection_metric must be accuracy, macro_f1, or balanced_accuracy")
+        selection_metric = _canonical_selection_metric(config.selection_metric)
         self.model, self.tokenizer, self.config = model, tokenizer, config
+        self.selection_metric = selection_metric
         self.device, self.class_order = torch.device(config.device), tuple(class_order)
         self.model.to(self.device)
         self.loss_fn = nn.CrossEntropyLoss()
-        self.optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=config.learning_rate, weight_decay=config.weight_decay)
+        self.optimizer = torch.optim.AdamW(_optimizer_groups(model, config), weight_decay=config.weight_decay)
         self.output_dir = Path(output_dir)
         for name in ("checkpoints", "metrics", "predictions"):
             (self.output_dir / name).mkdir(parents=True, exist_ok=True)
@@ -102,8 +105,8 @@ class OpenTrainer:
             metrics = self.evaluate(val_loader)
             row = {"epoch": float(epoch), "train_loss": total_loss / max(examples, 1), **metrics}; history.append(row)
             torch.save({"epoch": epoch, "model_state": self.model.state_dict(), "optimizer_state": self.optimizer.state_dict(), "history": history, "class_order": self.class_order}, self.output_dir / "checkpoints" / "latest.pt")
-            if metrics[self.config.selection_metric] > best:
-                best = metrics[self.config.selection_metric]
+            if metrics[self.selection_metric] > best:
+                best = metrics[self.selection_metric]
                 torch.save({"epoch": epoch, "model_state": self.model.state_dict(), "class_order": self.class_order}, self.output_dir / "checkpoints" / "best.pt")
         with (self.output_dir / "metrics" / "history.csv").open("w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=history[0].keys()); writer.writeheader(); writer.writerows(history)
@@ -115,3 +118,29 @@ class OpenTrainer:
             test_metrics = self.evaluate(test_loader, artifact_name="test_best")
             (self.output_dir / "metrics" / "test_metrics.json").write_text(json.dumps(test_metrics, indent=2), encoding="utf-8")
         return history
+
+
+def _canonical_selection_metric(metric: str) -> str:
+    aliases = {"accuracy": "top1_accuracy", "top1": "top1_accuracy", "top1_accuracy": "top1_accuracy"}
+    canonical = aliases.get(metric, metric)
+    if canonical not in {"top1_accuracy", "macro_f1", "balanced_accuracy"}:
+        raise ValueError("selection_metric must be top1_accuracy, macro_f1, or balanced_accuracy")
+    return canonical
+
+
+def _optimizer_groups(model: nn.Module, config: OpenTrainerConfig) -> list[dict[str, Any]]:
+    """Create disjoint head and final-two-BERT parameter groups for AdamW."""
+    text_encoder = getattr(model, "text_encoder", None)
+    if text_encoder is None:
+        raise ValueError("Open model must expose text_encoder for BERT parameter grouping")
+    bert_parameters = [parameter for layer in selected_bert_layers(text_encoder, "last2") for parameter in layer.parameters() if parameter.requires_grad]
+    bert_ids = {id(parameter) for parameter in bert_parameters}
+    if len(bert_ids) != len(bert_parameters):
+        raise RuntimeError("BERT optimizer parameters must not be duplicated")
+    head_parameters = [parameter for parameter in model.parameters() if parameter.requires_grad and id(parameter) not in bert_ids]
+    all_ids = {id(parameter) for parameter in model.parameters() if parameter.requires_grad}
+    if not bert_parameters or not head_parameters or bert_ids & {id(parameter) for parameter in head_parameters}:
+        raise RuntimeError("Open optimizer requires non-empty, disjoint head and BERT groups")
+    if all_ids != bert_ids | {id(parameter) for parameter in head_parameters}:
+        raise RuntimeError("Open optimizer groups must cover every trainable parameter exactly once")
+    return [{"params": head_parameters, "lr": config.head_lr}, {"params": bert_parameters, "lr": config.bert_lr}]
