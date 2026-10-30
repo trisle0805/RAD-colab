@@ -49,3 +49,18 @@ def test_padding_mask_excludes_padded_text_but_not_image_tokens() -> None:
     assert torch.allclose(first["logits"], second["logits"], atol=1e-6)
     assert torch.all(first["attention"][:, :, 3:] == 0)
     assert torch.any(first["attention"][:, :, :2] > 0)
+
+
+def test_query_chunking_matches_unchunked_attention() -> None:
+    torch.manual_seed(23)
+    full = OpenFusionHead(16, 4, num_heads=8).eval()
+    chunked = OpenFusionHead(16, 4, num_heads=8, query_chunk_size=2).eval()
+    chunked.load_state_dict(full.state_dict())
+    queries, memory = torch.randn(5, 16), torch.randn(2, 6, 16)
+    padding = torch.tensor([[False, False, False, False, True, True], [False, False, False, True, True, True]])
+
+    expected = full(queries, memory, memory_padding_mask=padding, return_attention=True)
+    actual = chunked(queries, memory, memory_padding_mask=padding, return_attention=True)
+
+    for key in ("latent_proposition", "pooled", "logits", "attention"):
+        assert torch.allclose(expected[key], actual[key], atol=1e-6)

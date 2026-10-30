@@ -23,12 +23,15 @@ from proposition.models.cross_attention import PropositionCrossAttention
 class OpenFusionHead(nn.Module):
     """One MHA cross-attention layer, proposition mean pooling, and linear logits."""
 
-    def __init__(self, embed_dim: int, num_diseases: int, num_heads: int = 8) -> None:
+    def __init__(self, embed_dim: int, num_diseases: int, num_heads: int = 8, query_chunk_size: int | None = None) -> None:
         super().__init__()
         if embed_dim <= 0 or num_diseases <= 0:
             raise ValueError("embed_dim and num_diseases must be positive")
+        if query_chunk_size is not None and query_chunk_size < 1:
+            raise ValueError("query_chunk_size must be positive when supplied")
         self.cross_attention = PropositionCrossAttention(embed_dim, num_heads)
         self.classifier = nn.Linear(embed_dim, num_diseases)
+        self.query_chunk_size = query_chunk_size
 
     def forward(
         self,
@@ -38,13 +41,16 @@ class OpenFusionHead(nn.Module):
         memory_padding_mask: Tensor | None = None,
         return_attention: bool = False,
     ) -> dict[str, Tensor]:
-        result = self.cross_attention(
-            proposition_queries,
-            patient_memory,
-            memory_key_padding_mask=memory_padding_mask,
-            return_attention=return_attention,
-        )
-        latent_proposition, attention = result if return_attention else (result, None)
+        chunks = proposition_queries.split(self.query_chunk_size or proposition_queries.shape[0])
+        latent_chunks, attention_chunks = [], []
+        for chunk in chunks:
+            result = self.cross_attention(chunk, patient_memory, memory_key_padding_mask=memory_padding_mask, return_attention=return_attention)
+            latent, attention = result if return_attention else (result, None)
+            latent_chunks.append(latent)
+            if attention is not None:
+                attention_chunks.append(attention)
+        latent_proposition = torch.cat(latent_chunks, dim=1)
+        attention = torch.cat(attention_chunks, dim=1) if attention_chunks else None
         pooled = latent_proposition.mean(dim=1)
         output = {
             "logits": self.classifier(pooled),
@@ -74,6 +80,7 @@ class OpenFusionModel(nn.Module):
         embed_dim: int,
         num_diseases: int,
         num_heads: int = 8,
+        query_chunk_size: int | None = None,
     ) -> None:
         super().__init__()
         if not query_descriptions or any(not value for value in query_descriptions):
@@ -83,7 +90,7 @@ class OpenFusionModel(nn.Module):
         self.query_descriptions = tuple(query_descriptions)
         self.query_tokenizer = query_tokenizer
         self.image_projection = nn.Linear(2048, embed_dim)
-        self.fusion = OpenFusionHead(embed_dim, num_diseases, num_heads)
+        self.fusion = OpenFusionHead(embed_dim, num_diseases, num_heads, query_chunk_size)
         self.register_buffer("proposition_queries", torch.empty(0, embed_dim), persistent=True)
 
         self._freeze_module(self.image_encoder)

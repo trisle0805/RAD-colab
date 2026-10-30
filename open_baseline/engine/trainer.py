@@ -20,6 +20,7 @@ class OpenTrainerConfig:
     learning_rate: float
     weight_decay: float
     selection_metric: str
+    topk: tuple[int, ...] = (1, 2, 3)
 
 
 class OpenTrainer:
@@ -47,18 +48,32 @@ class OpenTrainer:
         labels = torch.as_tensor(batch["disease_index"], device=self.device, dtype=torch.long)
         return images, tokens, labels
 
-    @staticmethod
-    def _scores(predictions: Tensor, targets: Tensor) -> dict[str, float]:
-        accuracy = float((predictions == targets).float().mean().item())
-        classes = torch.unique(targets)
-        recalls, f1s = [], []
-        for klass in classes:
-            tp = ((predictions == klass) & (targets == klass)).sum().float()
-            fp = ((predictions == klass) & (targets != klass)).sum().float()
-            fn = ((predictions != klass) & (targets == klass)).sum().float()
-            recalls.append(tp / (tp + fn).clamp_min(1))
-            f1s.append(2 * tp / (2 * tp + fp + fn).clamp_min(1))
-        return {"accuracy": accuracy, "macro_f1": float(torch.stack(f1s).mean()), "balanced_accuracy": float(torch.stack(recalls).mean())}
+    def _scores(self, probabilities: Tensor, targets: Tensor) -> dict[str, float]:
+        """Match RAD SkinCAP multiclass definitions, including strict-rank ties."""
+        scores, target = probabilities.detach().numpy(), targets.detach().numpy()
+        topk = sorted({int(k) for k in self.config.topk})
+        if not topk or any(k < 1 for k in topk) or any(k > scores.shape[1] for k in topk):
+            raise ValueError("topk must be positive and cannot exceed the number of classes")
+        true_scores = scores[np.arange(len(target)), target]
+        ranks = 1 + np.sum(scores > true_scores[:, None], axis=1)
+        predicted = np.argmax(scores, axis=1)
+        observed = np.unique(target)
+        f1s, recalls = [], []
+        for klass in observed:
+            true_positive = np.sum((target == klass) & (predicted == klass))
+            false_positive = np.sum((target != klass) & (predicted == klass))
+            false_negative = np.sum((target == klass) & (predicted != klass))
+            denominator = 2 * true_positive + false_positive + false_negative
+            f1s.append(0.0 if denominator == 0 else 2 * true_positive / denominator)
+            recalls.append(true_positive / (true_positive + false_negative))
+        metrics = {"macro_f1": float(np.mean(f1s)), "balanced_accuracy": float(np.mean(recalls))}
+        for k in topk:
+            metrics[f"top{k}_accuracy"] = float(np.mean(ranks <= k))
+            if k >= 2:
+                reciprocal = np.where(ranks <= k, 1.0 / ranks, 0.0)
+                metrics[f"mrr_at_{k}"] = float(np.mean(reciprocal))
+                metrics[f"macro_mrr_at_{k}"] = float(np.mean([np.mean(reciprocal[target == klass]) for klass in np.unique(target)]))
+        return metrics
 
     def evaluate(self, loader: DataLoader, *, artifact_name: str | None = None) -> dict[str, float]:
         self.model.eval(); all_logits: list[Tensor] = []; all_targets: list[Tensor] = []; all_cases: list[str] = []
@@ -69,9 +84,9 @@ class OpenTrainer:
                 all_logits.append(logits.cpu()); all_targets.append(targets.cpu()); all_cases.extend(str(x) for x in batch["case_id"])
         logits, targets = torch.cat(all_logits), torch.cat(all_targets)
         probabilities = logits.softmax(dim=-1); predictions = probabilities.argmax(dim=-1)
-        metrics = self._scores(predictions, targets)
+        metrics = self._scores(probabilities, targets)
         if artifact_name:
-            np.savez_compressed(self.output_dir / "predictions" / f"{artifact_name}.npz", case_id=np.asarray(all_cases), target=targets.numpy(), logits=logits.numpy(), probabilities=probabilities.numpy(), prediction=predictions.numpy(), class_order=np.asarray(self.class_order))
+            np.savez_compressed(self.output_dir / "predictions" / f"{artifact_name}.npz", case_id=np.asarray(all_cases), target=targets.detach().numpy(), logits=logits.detach().numpy(), probabilities=probabilities.detach().numpy(), prediction=predictions.detach().numpy(), class_order=np.asarray(self.class_order))
         return metrics
 
     def fit(self, train_loader: DataLoader, val_loader: DataLoader, *, epochs: int, test_loader: DataLoader | None = None) -> list[dict[str, float]]:
