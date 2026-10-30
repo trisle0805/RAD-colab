@@ -15,7 +15,7 @@ from open_baseline.engine import OpenTrainer, OpenTrainerConfig
 from open_baseline.engine.trainer import _canonical_selection_metric, _optimizer_groups
 
 
-def _write_split(tmp_path: Path, name: str, rows, labels=("label_a", "label_b")) -> Path:
+def _write_split(tmp_path: Path, name: str, rows, labels=("disease_a", "disease_b")) -> Path:
     path = tmp_path / name
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=("image", "text", *labels))
@@ -25,32 +25,37 @@ def _write_split(tmp_path: Path, name: str, rows, labels=("label_a", "label_b"))
 
 def test_open_dataset_masks_caption_and_derives_disease_index(tmp_path: Path) -> None:
     Image.new("RGB", (2, 2)).save(tmp_path / "one.png")
-    csv_path = _write_split(tmp_path, "train.csv", [{"image": "one.png", "text": "Psoriasis and eczema are noted.", "label_a": 0, "label_b": 1}])
+    csv_path = _write_split(tmp_path, "train.csv", [{"image": "one.png", "text": "Psoriasis and eczema are noted.", "disease_a": 0, "disease_b": 1}])
     dataset = OpenSkinCAPDataset(csv_path, disease_aliases={"psoriasis": [], "eczema": []}, image_root=tmp_path)
 
     row = dataset[0]
-    assert dataset.class_order == ("label_a", "label_b")
+    assert dataset.class_order == ("disease_a", "disease_b")
     assert row["case_id"] == "one.png"
     assert row["disease_index"] == 1
     assert row["caption"] == "[DISEASE] and [DISEASE] are noted."
 
 
-def test_open_dataset_inferrs_label_columns_in_named_schema(tmp_path: Path) -> None:
+def test_open_dataset_named_schema_requires_explicit_label_columns(tmp_path: Path) -> None:
     Image.new("RGB", (2, 2)).save(tmp_path / "one.png")
     path = tmp_path / "named.csv"
-    path.write_text("case_id,image,text,label_a,label_b\ncase-1,one.png,note,1,0\n", encoding="utf-8")
-    dataset = OpenSkinCAPDataset(path, disease_aliases=[], image_root=tmp_path)
-    assert dataset.class_order == ("label_a", "label_b")
+    path.write_text("case_id,image,text,disease_a,disease_b\ncase-1,one.png,note,1,0\n", encoding="utf-8")
+    dataset = OpenSkinCAPDataset(
+        path,
+        disease_aliases=[],
+        image_root=tmp_path,
+        label_columns=("disease_a", "disease_b"),
+    )
+    assert dataset.class_order == ("disease_a", "disease_b")
     assert dataset[0]["disease_index"] == 0
 
 
 def test_open_dataset_rejects_non_single_labels_and_order_mismatch(tmp_path: Path) -> None:
-    invalid = _write_split(tmp_path, "invalid.csv", [{"image": "a.png", "text": "x", "label_a": 1, "label_b": 1}])
+    invalid = _write_split(tmp_path, "invalid.csv", [{"image": "a.png", "text": "x", "disease_a": 1, "disease_b": 1}])
     with pytest.raises(ValueError, match="exactly one"):
         OpenSkinCAPDataset(invalid, disease_aliases=[])
-    reordered = _write_split(tmp_path, "reordered.csv", [{"image": "a.png", "text": "x", "label_b": 1, "label_a": 0}], labels=("label_b", "label_a"))
+    reordered = _write_split(tmp_path, "reordered.csv", [{"image": "a.png", "text": "x", "disease_b": 1, "disease_a": 0}], labels=("disease_b", "disease_a"))
     with pytest.raises(ValueError, match="class_order"):
-        OpenSkinCAPDataset(reordered, disease_aliases=[], class_order=("label_a", "label_b"))
+        OpenSkinCAPDataset(reordered, disease_aliases=[], class_order=("disease_a", "disease_b"))
 
 
 class _TinyDataset(Dataset):
