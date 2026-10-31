@@ -62,6 +62,56 @@ class OpenFusionHead(nn.Module):
         return output
 
 
+class OpenLatentDualHead(nn.Module):
+    """Independent image/text attention with flattened proposition latents."""
+
+    def __init__(self, embed_dim: int, num_diseases: int, num_propositions: int, latent_rank: int, num_heads: int = 8, query_chunk_size: int | None = None) -> None:
+        super().__init__()
+        if any(value <= 0 for value in (embed_dim, num_diseases, num_propositions, latent_rank, num_heads)):
+            raise ValueError("embed_dim, num_diseases, num_propositions, latent_rank, and num_heads must be positive")
+        if embed_dim % num_heads:
+            raise ValueError("embed_dim must be divisible by num_heads")
+        if query_chunk_size is not None and query_chunk_size <= 0:
+            raise ValueError("query_chunk_size must be positive when supplied")
+        self.num_propositions, self.embed_dim, self.query_chunk_size = num_propositions, embed_dim, query_chunk_size
+        self.image_attention = PropositionCrossAttention(embed_dim, num_heads)
+        self.text_attention = PropositionCrossAttention(embed_dim, num_heads)
+        self.image_reduce = nn.Linear(embed_dim, latent_rank)
+        self.text_reduce = nn.Linear(embed_dim, latent_rank)
+        self.classifier = nn.Linear(2 * num_propositions * latent_rank, num_diseases)
+
+    def forward(self, proposition_queries: Tensor, image_memory: Tensor, text_memory: Tensor, *, text_padding_mask: Tensor | None = None, return_attention: bool = False) -> dict[str, Tensor]:
+        self._validate_inputs(proposition_queries, image_memory, text_memory, text_padding_mask)
+        image_latents, text_latents, image_weights, text_weights = [], [], [], []
+        for queries in proposition_queries.split(self.query_chunk_size or self.num_propositions):
+            image_result = self.image_attention(queries, image_memory, return_attention=return_attention)
+            text_result = self.text_attention(queries, text_memory, memory_key_padding_mask=text_padding_mask, return_attention=return_attention)
+            image_latent, current_image_weights = image_result if return_attention else (image_result, None)
+            text_latent, current_text_weights = text_result if return_attention else (text_result, None)
+            image_latents.append(image_latent); text_latents.append(text_latent)
+            if return_attention:
+                image_weights.append(current_image_weights); text_weights.append(current_text_weights)
+        image_latent, text_latent = torch.cat(image_latents, dim=1), torch.cat(text_latents, dim=1)
+        features = torch.cat((self.image_reduce(image_latent).flatten(1), self.text_reduce(text_latent).flatten(1)), dim=1)
+        output = {"logits": self.classifier(features), "features": features, "image_latent": image_latent, "text_latent": text_latent}
+        if return_attention:
+            output["image_attention"] = torch.cat(image_weights, dim=1)
+            output["text_attention"] = torch.cat(text_weights, dim=1)
+        return output
+
+    def _validate_inputs(self, proposition_queries: Tensor, image_memory: Tensor, text_memory: Tensor, text_padding_mask: Tensor | None) -> None:
+        if proposition_queries.ndim != 2 or proposition_queries.shape != (self.num_propositions, self.embed_dim):
+            raise ValueError("proposition_queries must have shape [num_propositions, embed_dim]")
+        if image_memory.ndim != 3 or image_memory.shape[-1] != self.embed_dim:
+            raise ValueError("image_memory must have shape [B, Ni, embed_dim]")
+        if text_memory.ndim != 3 or text_memory.shape[-1] != self.embed_dim:
+            raise ValueError("text_memory must have shape [B, Nt, embed_dim]")
+        if image_memory.shape[0] != text_memory.shape[0]:
+            raise ValueError("image_memory and text_memory must have the same batch size")
+        if text_padding_mask is not None and (text_padding_mask.dtype != torch.bool or text_padding_mask.shape != text_memory.shape[:2]):
+            raise ValueError("text_padding_mask must be a bool tensor shaped [B, Nt]")
+
+
 class OpenFusionModel(nn.Module):
     """End-to-end K34 Open Baseline with frozen proposition query cache.
 
