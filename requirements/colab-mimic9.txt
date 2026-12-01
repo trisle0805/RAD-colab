@@ -1,0 +1,3 @@
+# MIMIC9 P1 uses the SkinCAP dependencies with a tested PEFT version.
+-r colab-skin.txt
+peft==0.14.0

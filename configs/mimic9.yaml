@@ -1,0 +1,14 @@
+# Supply prepared split CSVs with image path, report text, and nine ordered labels.
+ICD_train_file: ''
+ICD_val_file: ''
+ICD_test_file: ''
+image_root: ''
+kb_path: ''
+image_res: 512
+batch_size: 64
+test_batch_size: 64
+grad_accumulation_steps: 2
+num_workers: 2
+test_num_workers: 2
+optimizer: {opt: adamw, lr: 0.0001, weight_decay: 0.01}
+schedular: {sched: cosine, lr: 0.00005, epochs: 15, min_lr: 0.000001, decay_rate: 1, warmup_lr: 0.000001, warmup_epochs: 15, cooldown_epochs: 0}

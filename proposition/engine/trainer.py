@@ -175,6 +175,7 @@ def train_one_epoch(
     epoch: int | None = None,
     warmup_iterations: int = 0,
     warmup_interval: int = 100,
+    rad_warmup: bool = False,
 ) -> EpochResult:
     """Train for one epoch over encoded batches with gradient accumulation."""
 
@@ -203,7 +204,7 @@ def train_one_epoch(
         pending_steps += 1
         if pending_steps == accumulation_steps:
             optimizer.step()
-            if epoch == 0 and scheduler is not None and batch_index % warmup_interval == 0 and batch_index <= warmup_iterations:
+            if epoch == 0 and scheduler is not None and batch_index % warmup_interval == 0 and batch_index <= (warmup_iterations * warmup_interval if rad_warmup else warmup_iterations):
                 scheduler.step(batch_index // warmup_interval)
             optimizer.zero_grad(set_to_none=True)
             pending_steps = 0
@@ -226,7 +227,7 @@ def train_one_epoch(
                 if parameter.grad is not None:
                     parameter.grad.mul_(correction)
         optimizer.step()
-        if epoch == 0 and scheduler is not None and batch_index % warmup_interval == 0 and batch_index <= warmup_iterations:
+        if not rad_warmup and epoch == 0 and scheduler is not None and batch_index % warmup_interval == 0 and batch_index <= warmup_iterations:
             scheduler.step(batch_index // warmup_interval)
         optimizer.zero_grad(set_to_none=True)
 

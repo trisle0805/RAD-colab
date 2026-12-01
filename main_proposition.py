@@ -39,6 +39,8 @@ from proposition.engine.artifacts import (
     save_validation_artifacts,
 )
 from proposition.engine.pipeline import EncodedBatchStream, prepare_knowledge_tokens
+from proposition.engine.mimic_evaluation import save_mimic_evaluation
+from proposition.engine.mimic_checkpoint import reconcile_best, validate_identity
 from proposition.engine.trainer import evaluate, train_one_epoch
 from proposition.losses.pecl import PECLLoss
 from proposition.models.proposition_model import PropositionModel
@@ -139,8 +141,15 @@ def _checkpoint_state(
 
 
 def main(args: argparse.Namespace, config: dict[str, Any]) -> None:
-    if args.dataset != "skin":
-        raise ValueError("main_proposition.py currently supports only --dataset skin")
+    output = Path(args.output_dir)
+    if args.dataset == "skin":
+        (output / "run_info.json").unlink(missing_ok=True)
+    if args.dataset not in ("skin", "mimic9"):
+        raise ValueError("--dataset must be skin or mimic9")
+    if args.no_pecl is None:
+        args.no_pecl = args.dataset == "mimic9"
+    if not args.kb_path:
+        args.kb_path = config.get("kb_path", "kb_builder/outputs/final/kb_propositions.json")
     if not torch.cuda.is_available() and args.device.startswith("cuda"):
         raise RuntimeError("CUDA was requested but is unavailable")
     if args.clip_ratio != 0:
@@ -148,7 +157,6 @@ def main(args: argparse.Namespace, config: dict[str, Any]) -> None:
 
     seed_everything(args.seed)
     device = torch.device(args.device)
-    output = Path(args.output_dir)
     checkpoints = output / "checkpoints"
     for directory in (checkpoints, output / "predictions", output / "metrics", output / "checklist"):
         directory.mkdir(parents=True, exist_ok=True)
@@ -162,6 +170,39 @@ def main(args: argparse.Namespace, config: dict[str, Any]) -> None:
     labels = _labels(train_csv)
     if _labels(val_csv) != labels or _labels(test_csv) != labels:
         raise ValueError("train, validation, and test label columns must match exactly")
+    if args.dataset == "mimic9":
+        if len(labels) != 9:
+            raise ValueError("MIMIC9 requires exactly nine ordered label columns")
+        for csv_path in (train_csv, val_csv, test_csv):
+            frame = pd.read_csv(csv_path)
+            values = frame.iloc[:, 2:].to_numpy()
+            if not np.isin(values, (0, 1)).all() or not (values.sum(axis=1) == 1).all():
+                raise ValueError(f"MIMIC9 requires one-hot labels in {csv_path}")
+            if frame.iloc[:, :2].isna().any().any():
+                raise ValueError(f"missing image path or report text in {csv_path}")
+
+    identity = None
+    if args.dataset == "mimic9":
+        # Paths to hashed input files may move, but training settings and content must not change.
+        excluded = {"output_dir", "config", "train_csv", "val_csv", "test_csv", "kb_path", "device"}
+        identity = {
+            "version": 1,
+            "arguments": {key: value for key, value in vars(args).items() if key not in excluded},
+            "config": {key: value for key, value in config.items() if key not in {"ICD_train_file", "ICD_val_file", "ICD_test_file", "kb_path"}},
+            "inputs_sha256": {"kb": _sha256(args.kb_path), "train_csv": _sha256(train_csv),
+                              "val_csv": _sha256(val_csv), "test_csv": _sha256(test_csv),
+                              "ids_test_csv": _sha256(Path(test_csv).with_name("ids_test.csv"))},
+            "git_commit": _git_commit(),
+        }
+        latest_path = checkpoints / "latest.pt"
+        best_path = checkpoints / "best.pt"
+        if latest_path.is_file():
+            resume_state = torch.load(latest_path, map_location="cpu", weights_only=False)
+            validate_identity(resume_state, identity, latest_path)
+            reconcile_best(resume_state, best_path, identity)
+        elif best_path.exists():
+            raise ValueError("MIMIC9 best checkpoint exists without latest; use a new output directory")
+        (output / "run_info.json").unlink(missing_ok=True)
 
     kb = load_proposition_kb(args.kb_path, labels)
     tokenizer = AutoTokenizer.from_pretrained(args.bert_model_name, do_lower_case=True)
@@ -252,6 +293,9 @@ def main(args: argparse.Namespace, config: dict[str, Any]) -> None:
         torch.cuda.reset_peak_memory_stats(device)
     for epoch in range(start_epoch, max_epoch):
         started = time.perf_counter()
+        if args.dataset == "mimic9" and epoch > 0:
+            scheduler.step(epoch + int(config["schedular"].get("warmup_epochs", 0)))
+        print(f"Epoch {epoch + 1}/{max_epoch} starting; learning rate: {optimizer.param_groups[0]['lr']:.8g}", flush=True)
         image_encoder.train()
         text_encoder.train()
         train_result = train_one_epoch(
@@ -266,6 +310,7 @@ def main(args: argparse.Namespace, config: dict[str, Any]) -> None:
             scheduler=scheduler,
             epoch=epoch,
             warmup_iterations=int(config["schedular"].get("warmup_epochs", 0)),
+            rad_warmup=args.dataset == "mimic9",
         )
         image_encoder.eval()
         text_encoder.eval()
@@ -299,17 +344,21 @@ def main(args: argparse.Namespace, config: dict[str, Any]) -> None:
             model, image_encoder, text_encoder, optimizer, scheduler, epoch, record,
             best_epoch, best_score, generator, config,
         )
+        if identity is not None:
+            checkpoint["mimic9_identity"] = identity
         save_checkpoint(latest, checkpoint)
         if is_best:
             save_checkpoint(checkpoints / "best.pt", checkpoint)
         epoch_times.append(time.perf_counter() - started)
-        if epoch + 1 < max_epoch:
+        if args.dataset != "mimic9" and epoch + 1 < max_epoch:
             scheduler.step(epoch + 1)
 
     best_path = checkpoints / "best.pt"
     if not best_path.is_file():
         raise FileNotFoundError(f"best checkpoint not found: {best_path}")
     best = torch.load(best_path, map_location=device, weights_only=False)
+    if int(best["best_epoch"]) != int(best["epoch"]) + 1:
+        raise ValueError("best checkpoint epoch does not match best_epoch")
     model.load_state_dict(best["model"])
     image_encoder.load_state_dict(best["image_encoder"])
     text_encoder.load_state_dict(best["text_encoder"])
@@ -331,6 +380,8 @@ def main(args: argparse.Namespace, config: dict[str, Any]) -> None:
         best_validation_score=float(best["best_validation_score"]), topk=args.topk,
         image_paths=test_image_paths,
     )
+    if args.dataset == "mimic9":
+        save_mimic_evaluation(test_result, test_csv, labels, output)
     checklist_generator = torch.Generator().manual_seed(args.seed)
     selected_attention_samples = torch.randperm(
         len(test_dataset), generator=checklist_generator
@@ -362,7 +413,9 @@ def main(args: argparse.Namespace, config: dict[str, Any]) -> None:
         "seed": args.seed,
         "git_commit": _git_commit(),
         "sha256": {"kb": _sha256(args.kb_path), "train_csv": _sha256(train_csv),
-                   "val_csv": _sha256(val_csv), "test_csv": _sha256(test_csv)},
+                   "val_csv": _sha256(val_csv), "test_csv": _sha256(test_csv),
+                   "best_checkpoint": _sha256(best_path),
+                   **({"ids_test_csv": _sha256(Path(test_csv).with_name("ids_test.csv"))} if args.dataset == "mimic9" else {})},
         "sample_counts": {"train": len(train_dataset), "validation": len(val_dataset), "test": len(test_dataset)},
         "num_diseases": kb.num_diseases,
         "num_propositions": kb.num_propositions,
@@ -387,19 +440,20 @@ def main(args: argparse.Namespace, config: dict[str, Any]) -> None:
     _atomic_json(output / "run_config.json", run_config)
     if args.query_level == "proposition":
         kb.write_proposition_index(output / "checklist" / "proposition_index.json")
+    _atomic_json(output / "run_info.json", run_config)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", default="skin")
-    parser.add_argument("--config", default="configs/skin.yaml")
+    parser.add_argument("--dataset", choices=("skin", "mimic9"), default="skin")
+    parser.add_argument("--config", default=None)
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--run_id", default="P1_s42")
     parser.add_argument("--train_csv", default="")
     parser.add_argument("--val_csv", default="")
     parser.add_argument("--test_csv", default="")
     parser.add_argument("--image_root", default="")
-    parser.add_argument("--kb_path", default="kb_builder/outputs/final/kb_propositions.json")
+    parser.add_argument("--kb_path", default="")
     parser.add_argument("--image_encoder_name", default="resnet50")
     parser.add_argument("--bert_model_name", required=True)
     parser.add_argument("--embed_dim", type=int, default=768)
@@ -416,7 +470,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lambda_label", type=float, default=1.0)
     parser.add_argument("--beta_pecl", type=float, default=1.0)
     parser.add_argument("--no_label_branch", action="store_true")
-    parser.add_argument("--no_pecl", action="store_true")
+    pecl_options = parser.add_mutually_exclusive_group()
+    pecl_options.add_argument("--no_pecl", dest="no_pecl", action="store_true")
+    pecl_options.add_argument("--pecl", dest="no_pecl", action="store_false")
+    parser.set_defaults(no_pecl=None)
     parser.add_argument("--negative_ratio", type=int, default=5)
     parser.add_argument("--temperature_text", type=float, default=0.5)
     parser.add_argument("--temperature_vision", type=float, default=2.0)
@@ -433,6 +490,8 @@ if __name__ == "__main__":
         raise ValueError("--topk values must be positive")
     if parsed.attention_topk <= 0:
         raise ValueError("--attention_topk must be positive")
+    if parsed.config is None:
+        parsed.config = f"configs/{parsed.dataset}.yaml"
     with Path(parsed.config).open("r", encoding="utf-8") as handle:
         yaml_config = yaml.safe_load(handle)
     main(parsed, yaml_config)

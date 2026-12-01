@@ -15,3 +15,9 @@ kb_builder/outputs/extract/*.meta.json
 kb_builder/outputs/dedup/*.prompt.txt
 kb_builder/outputs/dedup/*.response.txt
 kb_builder/outputs/dedup/*.meta.json
+
+# Local MIMIC data and derived knowledge bases
+documents/*mimic*
+documents/text_report_masked.csv
+documents/propositions_9class.csv
+assets/mimic9/*.json
